@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Night Pitch</title>
+<style>
+  :root { --bg:#08150f; --card:#10241a; --line:#22432f; --text:#eaf6ee; --muted:#8fae9c; --lime:#c6f432; --red:#ff8a80; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:900px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { margin:0; color:var(--lime); font-size:2rem; text-transform:uppercase; font-style:italic; }
+  h2 { margin:0 0 12px; font-size:1.1rem; }
+  .muted { color:var(--muted); font-size:.9rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-top:16px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  .row > input, .row > select { flex:1; min-width:140px; }
+  input,select,button { font:inherit; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--text); padding:10px 12px; color-scheme:dark; }
+  button { cursor:pointer; font-weight:700; }
+  button.main, button.picked { background:var(--lime); border-color:var(--lime); color:#10240a; }
+  button:disabled { opacity:.35; cursor:default; }
+  .slots { display:grid; grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); gap:8px; margin:12px 0; }
+  .slots small { display:block; font-weight:400; }
+  .tablewrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:.92rem; }
+  th,td { text-align:left; padding:8px; border-bottom:1px solid var(--line); }
+  #msg { position:sticky; top:8px; margin-top:12px; padding:10px 14px; border-radius:10px; background:#3b1717; color:var(--red); font-weight:700; }
+  #msg.ok { background:#203a12; color:var(--lime); }
+  #msg:empty { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Night Pitch</h1>
+  <div class="muted">Book a court by the hour. Pay at the ground.</div>
+  <div id="msg" role="status"></div>
+
+  <section class="card">
+    <h2>1. Pick a ground and day</h2>
+    <div class="row">
+      <select id="ground" aria-label="Ground"></select>
+      <input id="date" type="date" aria-label="Date">
+    </div>
+    <h2 style="margin-top:16px">2. Pick an hour</h2>
+    <div class="slots" id="slots"></div>
+    <form id="book" class="row">
+      <input name="customer" placeholder="Your name" maxlength="80" required>
+      <input name="phone" type="tel" placeholder="Phone number" maxlength="20" required>
+      <button class="main" id="place" disabled>Book this hour</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>My booking</h2>
+    <form id="track" class="row">
+      <input name="code" placeholder="Booking code" required>
+      <button>Check</button>
+      <button type="button" id="cancel">Cancel booking</button>
+    </form>
+    <p id="result"></p>
+  </section>
+
+  <section class="card">
+    <h2>Staff</h2>
+    <form id="login" class="row"><input name="token" type="password" placeholder="Admin token" required><button class="main">Unlock</button></form>
+    <div id="panel" hidden>
+      <form id="add" class="row">
+        <input name="name" placeholder="Ground name" maxlength="80" required>
+        <input name="price" type="number" min="1" placeholder="Day price (Rs)" required>
+        <input name="peakPrice" type="number" min="1" placeholder="Price from 6 pm (Rs)" required>
+        <button class="main">Add ground</button>
+      </form>
+      <p class="row"><button id="sample">Load sample grounds</button><button id="removeGround">Remove selected ground</button></p>
+      <h2>Upcoming bookings</h2>
+      <div class="tablewrap"><table>
+        <thead><tr><th>When</th><th>Ground</th><th>Customer</th><th>Price</th><th>Status</th><th></th></tr></thead>
+        <tbody id="list"></tbody>
+      </table></div>
+    </div>
+  </section>
+</main>
+<script>
+let token = "", hour = null;
+const $ = id => document.getElementById(id);
+const rs = n => "Rs " + n.toLocaleString("en-US");
+const time = h => (h % 12 || 12) + ":00 " + (h < 12 ? "am" : "pm");
+
+// Build elements with textContent only, so user input cannot inject HTML.
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+async function api(path, method = "GET", body) {
+  const res = await fetch(path, {method, headers: token ? {"x-admin-token": token} : {},
+    body: body && JSON.stringify(body)});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Request failed");
+  return data;
+}
+function say(text, ok) { $("msg").textContent = text; $("msg").className = ok ? "ok" : ""; }
+async function run(fn) { try { await fn(); } catch (e) { say(e.message); } }
+
+async function loadGrounds() {
+  const {grounds, today, lastDay} = await api("/api/grounds");
+  const picked = $("ground").value;
+  $("ground").replaceChildren(...grounds.map(g => new Option(g.name, g.id)));
+  if (grounds.some(g => g.id === picked)) $("ground").value = picked;
+  Object.assign($("date"), {min: today, max: lastDay, value: $("date").value || today});
+  $("sample").hidden = grounds.length > 0;
+  await loadSlots();
+}
+let request = 0;
+async function loadSlots() {
+  const mine = ++request;
+  hour = null; $("place").disabled = true; $("slots").replaceChildren();
+  if (!$("ground").value) { $("slots").append(el("span", {className: "muted", textContent: "No grounds yet."})); return; }
+  const {slots} = await api("/api/slots/" + $("ground").value + "/" + $("date").value);
+  if (mine !== request) return;  // the user already picked something else
+  $("slots").replaceChildren(...slots.map(s => {
+    const b = el("button", {type: "button", disabled: !s.free}, time(s.hour),
+      el("small", {textContent: s.free ? rs(s.price) : "Not free"}));
+    b.onclick = () => {
+      hour = s.hour; $("place").disabled = false;
+      $("slots").querySelectorAll("button").forEach(x => x.classList.toggle("picked", x === b));
+    };
+    return b;
+  }));
+}
+async function loadBookings() {
+  if (!token) return;
+  const {bookings} = await api("/api/bookings");
+  $("list").replaceChildren(...bookings.map(b => {
+    const act = (label, path) => el("button", {textContent: label, onclick: () => {
+      if (path.includes("remove") && !confirm("Cancel this booking?")) return;
+      run(async () => { await api(path, "POST", {code: b.code}); await loadBookings(); await loadSlots(); });
+    }});
+    const cell = (...c) => el("td", {}, ...c);
+    return el("tr", {},
+      cell(b.date + ", " + time(b.hour)), cell(b.ground), cell(b.customer + " (" + b.phone + ")"),
+      cell(rs(b.price)), cell(b.status),
+      cell(...(b.status === "Pending" ? [act("Confirm", "/api/confirm"), " "] : []), act("Cancel", "/api/remove-booking")));
+  }));
+}
+function onSubmit(id, fn) {
+  $(id).onsubmit = e => {
+    e.preventDefault();
+    const form = e.target, button = form.querySelector("button");
+    button.disabled = true;
+    run(() => fn(Object.fromEntries(new FormData(form)), form))
+      .finally(() => { button.disabled = id === "book" && hour === null; });
+  };
+}
+onSubmit("book", async (d, form) => {
+  try {
+    const r = await api("/api/bookings", "POST", {...d, groundId: $("ground").value, date: $("date").value, hour});
+    form.reset();
+    say("Booked. Save your code: " + r.code + " (" + rs(r.price) + ")", true);
+  } finally {
+    await loadSlots(); await loadBookings();
+  }
+});
+onSubmit("track", async d => {
+  $("result").textContent = "";
+  const b = await api("/api/booking/" + encodeURIComponent(d.code.trim()));
+  $("result").textContent = b.ground + ", " + b.date + " at " + time(b.hour) + ", " + rs(b.price) + ": " + b.status;
+});
+$("cancel").onclick = () => run(async () => {
+  const code = $("track").elements.code.value.trim();
+  if (!code) return say("Enter your booking code first");
+  if (!confirm("Cancel this booking?")) return;
+  await api("/api/cancel", "POST", {code});
+  $("result").textContent = ""; say("Booking cancelled", true);
+  await loadSlots(); await loadBookings();
+});
+onSubmit("login", async d => {
+  token = d.token;
+  try { await api("/api/session"); } catch (e) { token = ""; throw e; }
+  $("panel").hidden = false; $("login").hidden = true; say("Staff panel unlocked", true);
+  await loadBookings();
+});
+onSubmit("add", async (d, form) => { await api("/api/grounds", "POST", d); form.reset(); await loadGrounds(); });
+$("sample").onclick = () => run(async () => { await api("/api/grounds/sample", "POST"); await loadGrounds(); });
+$("removeGround").onclick = () => run(async () => {
+  if (!$("ground").value || !confirm("Remove the selected ground?")) return;
+  await api("/api/grounds/" + $("ground").value, "DELETE"); await loadGrounds();
+});
+$("ground").onchange = $("date").onchange = () => run(loadSlots);
+run(loadGrounds);
+</script>
+</body>
+</html>
